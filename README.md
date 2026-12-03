@@ -153,10 +153,26 @@ default in place. The bases are optional: the server and client call whatever th
 handed has, so a host that defines every method needn't derive from anything. The contract for each
 method is at the top of `server.h` and `client.h`.
 
-Connection management (saying hello, deciding who is a peer, when to give up on one) is up to you;
-the server serves only the peers you add, and `silent_ms` on each end says how long the other has
-been quiet. Both examples show a
-minimal one over plain UDP.
+**Sessions.** `connection.h` sets one up over raw datagrams, GoldSrc's way: a challenge, a connect
+that carries the wire version, accept or reject with a reason, keepalives, a timeout and a
+disconnect with a reason. Like the rest it sends nothing itself: pass it every datagram you receive,
+and send what it hands your host. Data passes through it untouched.
+
+```cpp
+goldnet::Listener<MyAddr> listener;       // server: listener.receive(from, bytes, size, host, now_ms)
+listener.set_max_peers(16);               // and listener.update(host, now_ms) every frame;
+listener.send(peer, bytes, size, host, now_ms);  // host gets connected, data, disconnected
+listener.disconnect(peer, "kicked", host);
+
+goldnet::Connector conn;                  // client: conn.start(host, now_ms), then receive/update
+conn.send(bytes, size, host, now_ms);     // host gets connected, failed (with why), data, disconnected
+```
+
+The hosts' methods are listed at the top of `connection.h`. Feed what arrives as data to
+`receive_uplink` or `apply`, and give `server.add_peer` / `remove_peer` the ids it connects and
+disconnects. Sessions are optional: the server serves only the peers you add, and `silent_ms` on
+each end says how long the other has been quiet, so a host with its own transport can do without.
+The examples run their own minimal sessions over plain UDP.
 
 ## Examples
 
