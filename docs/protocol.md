@@ -1,11 +1,12 @@
-# goldnet wire protocol (version 11)
+# goldnet wire protocol (version 12)
 
 The byte-level contract between goldnet's two ends: what a snapshot and an uplink packet contain,
 how each value is encoded, and what each end does with them. The README's **How it
 works** explains why the protocol is shaped this way; this page is what a second implementation
 would need to interoperate. The source of truth is `include/goldnet/` — `protocol.h` for the
 constants, `codec.h` and `buffer.h` for the encodings, `server.h` and `client.h` for the snapshot
-rules, `uplink.h` for the uplink's, `netchan.h` for the channel both carry.
+rules, `uplink.h` for the uplink's, `netchan.h` for the channel both carry, `connection.h` for the
+session they ride in.
 
 ## Primitives
 
@@ -30,17 +31,15 @@ The core hands bytes to its host and leaves delivery to it: `send(peer, packet)`
 may be lost, duplicated or reordered, and it does its own recovery. A reliable link works, but the
 recovery is then wasted and a loss stalls everything queued behind it.
 
-The Godot binding carries both as RPCs on a `GoldNetLink` node at `/root/__GoldNetLink`, through
-the inner `SceneMultiplayer` and therefore whatever `MultiplayerPeer` is installed, on channel 0:
+Each snapshot and uplink packet is one datagram, sent as it is: no header goes in front of it.
+goldnet-godot hands them to its `MultiplayerPeer` as unreliable packets on channel 0, and reads
+every packet that peer receives as one of goldnet's. Its own peer, `GoldNetPeer`, sends them over
+UDP in a session set up as **Connection** describes; on another peer (ENet, say) they ride that
+peer's own sessions.
 
-| RPC        | Direction       | Transfer mode         | Argument |
-|------------|-----------------|-----------------------|----------|
-| `_gn_recv` | server → client | `UNRELIABLE`          | the snapshot, as a `PackedByteArray` |
-| `_gn_up`   | client → server | `UNRELIABLE`          | the uplink packet, as a `PackedByteArray` |
-
-Every other RPC between the server and a client is a message on the channel (see **Channel**), as
-GoldSrc's user messages rode its netchan: a reliable RPC in the reliable block, an unreliable one in
-the datagram. A message is `uvarint target` and then:
+In goldnet-godot every RPC between the server and a client, whatever its channel, is a message on
+the channel (see **Channel**), as GoldSrc's user messages rode its netchan: a reliable RPC in the
+reliable block, an unreliable one in the datagram. A message is `uvarint target` and then:
 
 - target 0, a registration: `uvarint id`, then the node path and the method name, each a
   `uvarint` length and UTF-8. Each end registers an id with a peer, reliably, the first time it
@@ -51,12 +50,55 @@ the datagram. A message is `uvarint target` and then:
   of the binding's own tags: 64 nil, 65 string and 66 StringName (`uvarint` length, UTF-8),
   67 PackedByteArray (`uvarint` length, bytes), 68 a float an f32 would change (8 bytes, binary64).
 
+## Connection
+
+`connection.h` sets up a session over raw datagrams as GoldSrc did, with connectionless packets.
+A packet whose first byte is `0xFF` is a control packet. Any other packet is data: a snapshot or an
+uplink packet, whose first byte is `WIRE_VERSION`, which is never `0xFF`. Control packets carry
+no version, so their layout stays fixed across versions and a mismatched client can still be told
+why it was refused.
+
+| Packet            | Direction | After `FF` |
+|-------------------|-----------|------------|
+| challenge request | C → S     | `01`, `u32 salt`, `u32 0` |
+| challenge         | S → C     | `02`, `u32 salt`, `u32 challenge` |
+| connect           | C → S     | `03`, `u32 salt`, `u32 challenge`, `u8 version`, `uvarint len`, info |
+| accept            | S → C     | `04`, `u32 salt`, `u32 peer_id` |
+| reject            | S → C     | `05`, `u32 salt`, `u8 refusal`, `u8 server version`, `uvarint len`, UTF-8 text |
+| disconnect        | both      | `06`, `u32 salt`, `uvarint len`, UTF-8 text |
+| keepalive         | both      | `07` |
+
+- **Salt.** The client picks a random nonzero `u32` for each attempt. Every reply echoes it, and a
+  client ignores a reply with any other. A disconnect carries the session's salt too, and either
+  end ignores one that doesn't match.
+- **Challenge.** The server answers a challenge request at once and keeps nothing: the challenge is
+  a keyed hash of the requesting address and the 10 s window (`CHALLENGE_WINDOW_MS`), good for
+  that window and the next. A connect whose challenge isn't the address's gets no answer, so a
+  forged source address can't open a session or be sent snapshots. The request is padded to the
+  size of the challenge, so the answer is never bigger than the ask.
+- **Admission.** With a good challenge the server checks, in order: the version (else refusal 2,
+  with its own version), whether it is taking connections (3), whether it is full (1), and its
+  host's verdict on the info (4, with the host's text). Then it picks a random peer id from 2 up
+  (1 is the server) and answers with accept.
+- **Retries.** The client sends the challenge request, and then the connect, every 500 ms
+  (`CONNECT_RETRY_MS`) until it has the answer, and gives up after 10 s (`CONNECT_TIMEOUT_MS`):
+  refusal 0, no answer. A connect with the salt of the session the address already has is a
+  repeat whose accept was lost, and gets the same accept again. A good connect with a new salt from
+  an address that has a session ends that session (a client restarted behind the same address)
+  and starts a new one.
+- **Data.** Once connected, data goes both ways with nothing added. The server takes data only from
+  addresses with a session, and the client only once connected.
+- **Ending.** Either end sends disconnect three times (`DISCONNECT_COPIES`) to leave, the server's
+  with its reason. An end that has heard nothing at all for 30 s (`SESSION_TIMEOUT_MS`) ends the
+  session. An end that has sent nothing for 1 s (`KEEPALIVE_MS`) sends a keepalive, which in a
+  running game never happens: snapshots and uplink packets go far more often.
+
 ## Snapshot
 
 One per peer per send, server to client.
 
 ```
-u8   version        WIRE_VERSION = 11
+u8   version        WIRE_VERSION = 12
 u16  seq            this frame's number for this peer
 u16  base_seq       the frame this one is a delta against; 0 = full state
 u32  server_time    the server's clock at send, ms
