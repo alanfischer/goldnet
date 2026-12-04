@@ -97,6 +97,21 @@ inline std::string get_text(Reader &r) {
 	return p ? std::string((const char *)p, len) : std::string();
 }
 
+inline void put_control(Writer &w, ControlType p_type) {
+	w.put_u8(CONTROL_BYTE);
+	w.put_u8(p_type);
+}
+
+inline Writer disconnect_packet(uint32_t p_salt, const std::string &p_text) {
+	Writer w;
+	put_control(w, CTL_DISCONNECT);
+	w.put_u32(p_salt);
+	put_text(w, p_text);
+	return w;
+}
+
+static const uint8_t KEEPALIVE_PACKET[2] = { CONTROL_BYTE, CTL_KEEPALIVE };
+
 // The server side. Addr is the host's address type: copyable, comparable with ==, and hashed by
 // AddrHash. A Host provides:
 //
@@ -108,12 +123,6 @@ inline std::string get_text(Reader &r) {
 template <class Addr, class AddrHash = std::hash<Addr>>
 class Listener {
 public:
-	struct Session {
-		Addr addr;
-		uint32_t salt = 0;
-		uint32_t last_heard = 0;
-		uint32_t last_sent = 0;
-	};
 
 	explicit Listener(uint64_t p_secret = 0) {
 		if (p_secret == 0) {
@@ -125,19 +134,12 @@ public:
 	}
 
 	void set_max_peers(int p_max) { max_peers_ = p_max; }
-	int max_peers() const { return max_peers_; }
 	void set_refuse_new(bool p_refuse) { refuse_new_ = p_refuse; }
-	bool refuse_new() const { return refuse_new_; }
 	void set_timeout_ms(uint32_t p_ms) { timeout_ms_ = p_ms; }
-	uint32_t timeout_ms() const { return timeout_ms_; }
 	// The version connects must carry. WIRE_VERSION unless a test needs a mismatch.
 	void set_version(uint8_t p_version) { version_ = p_version; }
 
 	bool has(int32_t p_peer) const { return sessions_.count(p_peer) != 0; }
-	const Session *session(int32_t p_peer) const {
-		auto it = sessions_.find(p_peer);
-		return it == sessions_.end() ? nullptr : &it->second;
-	}
 	std::vector<int32_t> peers() const {
 		std::vector<int32_t> out;
 		for (const auto &kv : sessions_) {
@@ -172,8 +174,7 @@ public:
 					return;
 				}
 				Writer w;
-				w.put_u8(CONTROL_BYTE);
-				w.put_u8(CTL_CHALLENGE);
+				put_control(w, CTL_CHALLENGE);
 				w.put_u32(salt);
 				w.put_u32(challenge(p_from, p_now / CHALLENGE_WINDOW_MS));
 				p_host.send(p_from, w.data(), w.size());
@@ -252,8 +253,7 @@ public:
 			if (p_now - s.last_heard > timeout_ms_) {
 				silent.push_back(kv.first);
 			} else if (p_now - s.last_sent >= KEEPALIVE_MS) {
-				const uint8_t ka[2] = { CONTROL_BYTE, CTL_KEEPALIVE };
-				p_host.send(s.addr, ka, sizeof(ka));
+				p_host.send(s.addr, KEEPALIVE_PACKET, sizeof(KEEPALIVE_PACKET));
 				s.last_sent = p_now;
 			}
 		}
@@ -282,11 +282,7 @@ public:
 		if (it == sessions_.end()) {
 			return;
 		}
-		Writer w;
-		w.put_u8(CONTROL_BYTE);
-		w.put_u8(CTL_DISCONNECT);
-		w.put_u32(it->second.salt);
-		put_text(w, p_text);
+		const Writer w = disconnect_packet(it->second.salt, p_text);
 		for (int i = 0; i < DISCONNECT_COPIES; i++) {
 			p_host.send(it->second.addr, w.data(), w.size());
 		}
@@ -306,6 +302,13 @@ public:
 	}
 
 private:
+	struct Session {
+		Addr addr;
+		uint32_t salt = 0;
+		uint32_t last_heard = 0;
+		uint32_t last_sent = 0;
+	};
+
 	std::unordered_map<int32_t, Session> sessions_;
 	std::unordered_map<Addr, int32_t, AddrHash> by_addr_;
 	uint64_t secret_ = 0;
@@ -329,8 +332,7 @@ private:
 	template <class Host>
 	void send_accept(Host &p_host, Session &p_s, int32_t p_id, uint32_t p_now) {
 		Writer w;
-		w.put_u8(CONTROL_BYTE);
-		w.put_u8(CTL_ACCEPT);
+		put_control(w, CTL_ACCEPT);
 		w.put_u32(p_s.salt);
 		w.put_u32((uint32_t)p_id);
 		p_s.last_sent = p_now;
@@ -340,8 +342,7 @@ private:
 	template <class Host>
 	void send_reject(Host &p_host, const Addr &p_to, uint32_t p_salt, Refusal p_why, const std::string &p_text) {
 		Writer w;
-		w.put_u8(CONTROL_BYTE);
-		w.put_u8(CTL_REJECT);
+		put_control(w, CTL_REJECT);
 		w.put_u32(p_salt);
 		w.put_u8((uint8_t)p_why);
 		w.put_u8(version_);
@@ -381,14 +382,12 @@ public:
 	};
 
 	void set_timeout_ms(uint32_t p_ms) { timeout_ms_ = p_ms; }
-	uint32_t timeout_ms() const { return timeout_ms_; }
 	void set_version(uint8_t p_version) { version_ = p_version; }
 	// Sent with the connect, for the server's host to admit or turn down.
 	void set_info(const std::vector<uint8_t> &p_info) { info_ = p_info; }
 
 	State state() const { return state_; }
 	int32_t peer_id() const { return state_ == CONNECTED ? peer_id_ : 0; }
-	uint32_t salt() const { return salt_; }
 
 	// p_salt: random, new for each attempt; 0 picks one.
 	template <class Host>
@@ -490,9 +489,8 @@ public:
 				state_ = ENDED;
 				p_host.disconnected(Ending::TIMED_OUT, std::string());
 			} else if (p_now - last_sent_ >= KEEPALIVE_MS) {
-				const uint8_t ka[2] = { CONTROL_BYTE, CTL_KEEPALIVE };
 				last_sent_ = p_now;
-				p_host.send(ka, sizeof(ka));
+				p_host.send(KEEPALIVE_PACKET, sizeof(KEEPALIVE_PACKET));
 			}
 		}
 	}
@@ -511,11 +509,7 @@ public:
 	template <class Host>
 	void disconnect(Host &p_host) {
 		if (state_ == CONNECTED || state_ == CONNECTING) {
-			Writer w;
-			w.put_u8(CONTROL_BYTE);
-			w.put_u8(CTL_DISCONNECT);
-			w.put_u32(salt_);
-			put_text(w, std::string());
+			const Writer w = disconnect_packet(salt_, std::string());
 			for (int i = 0; i < DISCONNECT_COPIES; i++) {
 				p_host.send(w.data(), w.size());
 			}
@@ -539,13 +533,12 @@ private:
 	template <class Host>
 	void send_handshake(Host &p_host, uint32_t p_now) {
 		Writer w;
-		w.put_u8(CONTROL_BYTE);
 		if (state_ == CHALLENGING) {
-			w.put_u8(CTL_CHALLENGE_REQUEST);
+			put_control(w, CTL_CHALLENGE_REQUEST);
 			w.put_u32(salt_);
 			w.put_u32(0);
 		} else {
-			w.put_u8(CTL_CONNECT);
+			put_control(w, CTL_CONNECT);
 			w.put_u32(salt_);
 			w.put_u32(challenge_);
 			w.put_u8(version_);
